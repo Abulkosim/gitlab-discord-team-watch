@@ -49,6 +49,9 @@ events to Discord and logs a one-line summary:
 3. Run as usual — each new event posts to the channel, e.g.
   `` `09:00:30`  **Aziz**  pushed 3 commits to main — fix auth · `org/api` ``
 
+   MR/issue refs (`!42`, `#7`), branch names, and comments are clickable — they
+   link straight to the MR, issue, commit list, or the exact comment on GitLab.
+
 Polls batch their new events into one message (split across messages if long);
 delivery is best-effort and never blocks polling.
 
