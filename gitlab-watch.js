@@ -131,11 +131,14 @@ const TARGET_LABEL = {
   Milestone: 'milestone', 'WikiPage::Meta': 'wiki',
 };
 
-function describe(event) {
+function describe(event, projUrl) {
   const action = event.action_name || 'did';
   const targetType = event.target_type || '';
   const title = event.target_title || '';
   const iid = event.target_iid;
+
+  // Masked link with <> so Discord doesn't unfurl an embed for every event.
+  const link = (text, urlPath) => (projUrl ? `[${text}](<${projUrl}${urlPath}>)` : text);
 
   const push = event.push_data;
   if (push) {
@@ -143,14 +146,29 @@ function describe(event) {
     const ref = push.ref || '';
     const plural = count === 1 ? 'commit' : 'commits';
     const ct = push.commit_title || '';
-    const base = `pushed ${count} ${plural} to ${ref}`;
+    const refText = ref ? link(ref, `/-/commits/${encodeURIComponent(ref)}`) : ref;
+    const base = `pushed ${count} ${plural} to ${refText}`;
     return ct ? `${base} — ${ct}` : base;
+  }
+
+  const note = event.note;
+  if ((targetType === 'Note' || targetType === 'DiffNote') && note) {
+    const anchor = `#note_${note.id}`;
+    if (note.noteable_type === 'MergeRequest' && note.noteable_iid != null) {
+      return `${action} MR ${link(`!${note.noteable_iid}`, `/-/merge_requests/${note.noteable_iid}${anchor}`)}`;
+    }
+    if (note.noteable_type === 'Issue' && note.noteable_iid != null) {
+      return `${action} issue ${link(`#${note.noteable_iid}`, `/-/issues/${note.noteable_iid}${anchor}`)}`;
+    }
+    if (note.noteable_type === 'Commit' && note.commit_id) {
+      return `${action} commit ${link(note.commit_id.slice(0, 8), `/-/commit/${note.commit_id}${anchor}`)}`;
+    }
   }
 
   const label = TARGET_LABEL[targetType] ?? targetType.toLowerCase();
   let ref = '';
-  if (targetType === 'MergeRequest' && iid) ref = ` !${iid}`;
-  else if (targetType === 'Issue' && iid) ref = ` #${iid}`;
+  if (targetType === 'MergeRequest' && iid != null) ref = ' ' + link(`!${iid}`, `/-/merge_requests/${iid}`);
+  else if (targetType === 'Issue' && iid != null) ref = ' ' + link(`#${iid}`, `/-/issues/${iid}`);
 
   const parts = [action];
   if (label) parts.push(label + ref);
@@ -160,15 +178,18 @@ function describe(event) {
 }
 
 const projectCache = new Map();
-async function projectName(event) {
+async function projectInfo(event) {
   const pid = event.project_id;
-  if (pid == null) return '';
+  if (pid == null) return { path: '', url: '' };
   if (!projectCache.has(pid)) {
     try {
       const proj = await apiGet(`/projects/${pid}`);
-      projectCache.set(pid, proj.path_with_namespace || String(pid));
+      projectCache.set(pid, {
+        path: proj.path_with_namespace || String(pid),
+        url: proj.web_url || '',
+      });
     } catch {
-      projectCache.set(pid, String(pid));
+      projectCache.set(pid, { path: String(pid), url: '' });
     }
   }
   return projectCache.get(pid);
@@ -182,10 +203,10 @@ function clockTime(iso) {
 
 async function discordLine(event) {
   const author = (event.author && event.author.name) || event._user.name;
-  const proj = await projectName(event);
+  const { path: proj, url: projUrl } = await projectInfo(event);
   const time = clockTime(event.created_at || '');
   const projPart = proj ? ` · \`${proj}\`` : '';
-  return `\`${time}\`  **${author}**  ${describe(event)}${projPart}`;
+  return `\`${time}\`  **${author}**  ${describe(event, projUrl)}${projPart}`;
 }
 
 async function postToDiscord(content) {
