@@ -36,6 +36,9 @@ const GROUP = (process.env.GITLAB_GROUP || '').trim();
 const USERS = (process.env.GITLAB_USERS || '').split(',').map((u) => u.trim()).filter(Boolean);
 const POLL_INTERVAL = parseInt(process.env.POLL_INTERVAL || '30', 10);
 const DISCORD_WEBHOOK_URL = (process.env.DISCORD_WEBHOOK_URL || '').trim();
+const MR_DIGEST_TIME = (process.env.MR_DIGEST_TIME || '09:30').trim();
+const MR_STALE_HOURS = parseInt(process.env.MR_STALE_HOURS || '24', 10);
+const DIGEST_ENABLED = MR_DIGEST_TIME.toLowerCase() !== 'off';
 
 function fail(msg) {
   process.stderr.write(color(`Error: `, 'bold', 'red') + msg + '\n');
@@ -49,6 +52,12 @@ if (!GROUP && USERS.length === 0) {
 }
 if (!DISCORD_WEBHOOK_URL) {
   fail('DISCORD_WEBHOOK_URL is not set. This tool posts team activity to Discord — set the webhook URL. See README.');
+}
+if (DIGEST_ENABLED && !/^([01]?\d|2[0-3]):[0-5]\d$/.test(MR_DIGEST_TIME)) {
+  fail(`MR_DIGEST_TIME must be HH:MM (24h clock) or 'off', got '${MR_DIGEST_TIME}'.`);
+}
+if (!Number.isInteger(MR_STALE_HOURS) || MR_STALE_HOURS < 1) {
+  fail(`MR_STALE_HOURS must be a positive number of hours, got '${process.env.MR_STALE_HOURS}'.`);
 }
 
 class HttpError extends Error {
@@ -222,16 +231,7 @@ async function postToDiscord(content) {
   }
 }
 
-async function notifyDiscord(newEvents) {
-  if (!DISCORD_WEBHOOK_URL || newEvents.length === 0) return;
-
-  const ordered = [...newEvents].reverse();
-  const lines = [];
-  for (const e of ordered) lines.push(await discordLine(e));
-
-  const n = ordered.length;
-  const title = `**${n} new event${n === 1 ? '' : 's'}**`;
-
+async function postLines(title, lines) {
   let first = true;
   let chunk = [], size = title.length + 1;
   for (const line of lines) {
@@ -243,6 +243,17 @@ async function notifyDiscord(newEvents) {
     size += line.length + 1;
   }
   if (chunk.length) await postToDiscord((first ? title + '\n' : '') + chunk.join('\n'));
+}
+
+async function notifyDiscord(newEvents) {
+  if (!DISCORD_WEBHOOK_URL || newEvents.length === 0) return;
+
+  const ordered = [...newEvents].reverse();
+  const lines = [];
+  for (const e of ordered) lines.push(await discordLine(e));
+
+  const n = ordered.length;
+  await postLines(`**${n} new event${n === 1 ? '' : 's'}**`, lines);
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -273,6 +284,113 @@ function warn(msg) {
   process.stderr.write(color(`[${stamp()}] `, 'dim') + color('warn ', 'yellow') + msg + '\n');
 }
 
+// ---- Daily review digest: MRs that are open, non-draft, unapproved, and
+// ---- quiet for MR_STALE_HOURS+. Posted once a day at MR_DIGEST_TIME.
+
+async function fetchPaged(p, params) {
+  const out = [];
+  for (let page = 1; ; page++) {
+    const batch = await apiGet(p, { ...params, per_page: '100', page: String(page) });
+    out.push(...batch);
+    if (batch.length < 100) break;
+  }
+  return out;
+}
+
+function waitingFor(iso) {
+  const ms = Date.now() - Date.parse(iso);
+  if (!Number.isFinite(ms) || ms < 0) return '?';
+  const hours = Math.floor(ms / 3600000);
+  const days = Math.floor(hours / 24);
+  if (days >= 1) return days + 'd' + (hours % 24 ? ` ${hours % 24}h` : '');
+  return `${hours}h`;
+}
+
+function mrProjectPath(mr) {
+  const full = mr.references && mr.references.full;
+  if (full) return full.replace(/!\d+$/, '');
+  const m = /^https?:\/\/[^/]+\/(.+?)\/-\//.exec(mr.web_url || '');
+  return m ? m[1] : '';
+}
+
+function digestLine(mr) {
+  const ref = mr.web_url ? `[!${mr.iid}](<${mr.web_url}>)` : `!${mr.iid}`;
+  const author = (mr.author && mr.author.name) || 'unknown';
+  const proj = mrProjectPath(mr);
+  const projPart = proj ? ` · \`${proj}\`` : '';
+  return `${ref}: ${mr.title} — ${author} · waiting ${waitingFor(mr.updated_at)}${projPart}`;
+}
+
+async function collectWaitingMRs(members) {
+  const byId = new Map();
+
+  if (GROUP) {
+    const gid = /^\d+$/.test(GROUP) ? GROUP : encodeURIComponent(GROUP);
+    const mrs = await fetchPaged(`/groups/${gid}/merge_requests`, { state: 'opened', wip: 'no' });
+    for (const mr of mrs) byId.set(mr.id, mr);
+  }
+
+  if (USERS.length) {
+    const userSet = new Set(USERS.map((u) => u.toLowerCase()));
+    const watched = members.filter((m) => userSet.has((m.username || '').toLowerCase()));
+    const perUser = await mapPool(watched, FETCH_CONCURRENCY, (m) =>
+      fetchPaged('/merge_requests', { scope: 'all', state: 'opened', wip: 'no', author_id: String(m.id) })
+        .catch(() => []));
+    for (const mr of perUser.flat()) byId.set(mr.id, mr);
+  }
+
+  const cutoff = Date.now() - MR_STALE_HOURS * 3600000;
+  const quiet = [...byId.values()].filter((mr) =>
+    !mr.draft && !mr.work_in_progress &&
+    Date.parse(mr.updated_at || '') < cutoff);
+
+  const unapproved = await mapPool(quiet, FETCH_CONCURRENCY, async (mr) => {
+    try {
+      const a = await apiGet(`/projects/${mr.project_id}/merge_requests/${mr.iid}/approvals`);
+      return !(a.approved_by && a.approved_by.length);
+    } catch {
+      return true; // can't tell — better to over-report than hide a stuck MR
+    }
+  });
+
+  const waiting = quiet.filter((_, i) => unapproved[i]);
+  waiting.sort((a, b) => String(a.updated_at || '').localeCompare(String(b.updated_at || '')));
+  return waiting;
+}
+
+async function runDigest(members) {
+  const waiting = await collectWaitingMRs(members);
+  if (!waiting.length) {
+    log(color('Review digest: nothing waiting for review — not posting.', 'dim'));
+    return;
+  }
+  const n = waiting.length;
+  const title = `**${n} MR${n === 1 ? '' : 's'} waiting for review** (quiet ${MR_STALE_HOURS}h+, no approvals)`;
+  await postLines(title, waiting.map(digestLine));
+  log(`Review digest posted: ${n} MR(s) waiting.`);
+}
+
+// Ticks every 30s instead of one long sleep so it fires promptly after
+// sleep/wake, and starting the daemon after digest time still posts today's.
+// Only a successful post marks the day done, so outages retry until it lands.
+async function digestScheduler(members) {
+  const [hh, mm] = MR_DIGEST_TIME.split(':').map(Number);
+  let lastFired = '';
+  for (;;) {
+    const now = new Date();
+    const due = now.getHours() > hh || (now.getHours() === hh && now.getMinutes() >= mm);
+    if (due && lastFired !== now.toDateString()) {
+      try {
+        await runDigest(members);
+        lastFired = now.toDateString();
+      } catch (err) {
+        warn(`review digest: ${err.message} — retrying in 30s`);
+      }
+    }
+    await sleep(30000);
+  }
+}
+
 async function main() {
   const watching = [
     GROUP ? `group ${GROUP}` : '',
@@ -282,8 +400,18 @@ async function main() {
   log(color(`Resolving team members from ${watching} …`, 'dim'));
 
   const members = await resolveMembers();
+
+  if (process.argv.includes('--digest-now')) {
+    await runDigest(members);
+    return;
+  }
+
   log(color(`Watching ${members.length} member(s) on ${BASE}.`, 'green') +
     ` Polling every ${POLL_INTERVAL}s, posting to Discord. Ctrl-C to quit.`);
+  if (DIGEST_ENABLED) {
+    log(color(`Daily review digest at ${MR_DIGEST_TIME} — MRs quiet ${MR_STALE_HOURS}h+ with no approvals.`, 'dim'));
+    digestScheduler(members).catch((e) => warn(`review digest loop stopped: ${e.message}`));
+  }
 
   // Remember which events we've already handled so we don't re-notify. Bounded
   // so a long-running daemon doesn't grow this set forever; old ids fall out of

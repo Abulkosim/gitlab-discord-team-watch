@@ -17,4 +17,7 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.abulkosim.gitlab-tea
 
 # Check if it's running
 launchctl print gui/$(id -u)/com.abulkosim.gitlab-team-watch | grep -E 'state|pid|last exit'
+
+# Post the review digest right now (one-off, safe alongside the service)
+node gitlab-watch.js --digest-now
 ```
