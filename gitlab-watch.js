@@ -38,6 +38,9 @@ const POLL_INTERVAL = parseInt(process.env.POLL_INTERVAL || '30', 10);
 const DISCORD_WEBHOOK_URL = (process.env.DISCORD_WEBHOOK_URL || '').trim();
 const MR_DIGEST_TIME = (process.env.MR_DIGEST_TIME || '09:30').trim();
 const MR_STALE_HOURS = parseInt(process.env.MR_STALE_HOURS || '24', 10);
+const MR_REVIEWER = (process.env.MR_REVIEWER || '').trim();
+const MR_EXCLUDE_PROJECTS = (process.env.MR_EXCLUDE_PROJECTS || '').split(',')
+  .map((p) => p.trim().toLowerCase()).filter(Boolean);
 const DIGEST_ENABLED = MR_DIGEST_TIME.toLowerCase() !== 'off';
 
 function fail(msg) {
@@ -313,6 +316,15 @@ function mrProjectPath(mr) {
   return m ? m[1] : '';
 }
 
+// Matches entries in MR_EXCLUDE_PROJECTS against the project's name
+// (`wms-i18n`) or its full path (`wms/backend/wms-i18n`), case-insensitively.
+function isExcludedProject(mr) {
+  if (!MR_EXCLUDE_PROJECTS.length) return false;
+  const path = mrProjectPath(mr).toLowerCase();
+  const name = path.slice(path.lastIndexOf('/') + 1);
+  return MR_EXCLUDE_PROJECTS.includes(path) || MR_EXCLUDE_PROJECTS.includes(name);
+}
+
 function digestLine(mr) {
   const ref = mr.web_url ? `[!${mr.iid}](<${mr.web_url}>)` : `!${mr.iid}`;
   const author = (mr.author && mr.author.name) || 'unknown';
@@ -321,27 +333,36 @@ function digestLine(mr) {
   return `${ref}: ${mr.title} — ${author} · waiting ${waitingFor(mr.updated_at)}${projPart}`;
 }
 
-async function collectWaitingMRs(members) {
+async function collectWaitingMRs(members, reviewer) {
   const byId = new Map();
 
-  if (GROUP) {
-    const gid = /^\d+$/.test(GROUP) ? GROUP : encodeURIComponent(GROUP);
-    const mrs = await fetchPaged(`/groups/${gid}/merge_requests`, { state: 'opened', wip: 'no' });
+  if (reviewer) {
+    // Only MRs where `reviewer` is an assigned reviewer, across every project
+    // the token can see.
+    const mrs = await fetchPaged('/merge_requests',
+      { scope: 'all', state: 'opened', wip: 'no', reviewer_username: reviewer });
     for (const mr of mrs) byId.set(mr.id, mr);
-  }
+  } else {
+    if (GROUP) {
+      const gid = /^\d+$/.test(GROUP) ? GROUP : encodeURIComponent(GROUP);
+      const mrs = await fetchPaged(`/groups/${gid}/merge_requests`, { state: 'opened', wip: 'no' });
+      for (const mr of mrs) byId.set(mr.id, mr);
+    }
 
-  if (USERS.length) {
-    const userSet = new Set(USERS.map((u) => u.toLowerCase()));
-    const watched = members.filter((m) => userSet.has((m.username || '').toLowerCase()));
-    const perUser = await mapPool(watched, FETCH_CONCURRENCY, (m) =>
-      fetchPaged('/merge_requests', { scope: 'all', state: 'opened', wip: 'no', author_id: String(m.id) })
-        .catch(() => []));
-    for (const mr of perUser.flat()) byId.set(mr.id, mr);
+    if (USERS.length) {
+      const userSet = new Set(USERS.map((u) => u.toLowerCase()));
+      const watched = members.filter((m) => userSet.has((m.username || '').toLowerCase()));
+      const perUser = await mapPool(watched, FETCH_CONCURRENCY, (m) =>
+        fetchPaged('/merge_requests', { scope: 'all', state: 'opened', wip: 'no', author_id: String(m.id) })
+          .catch(() => []));
+      for (const mr of perUser.flat()) byId.set(mr.id, mr);
+    }
   }
 
   const cutoff = Date.now() - MR_STALE_HOURS * 3600000;
   const quiet = [...byId.values()].filter((mr) =>
     !mr.draft && !mr.work_in_progress &&
+    !isExcludedProject(mr) &&
     Date.parse(mr.updated_at || '') < cutoff);
 
   const unapproved = await mapPool(quiet, FETCH_CONCURRENCY, async (mr) => {
@@ -358,14 +379,15 @@ async function collectWaitingMRs(members) {
   return waiting;
 }
 
-async function runDigest(members) {
-  const waiting = await collectWaitingMRs(members);
+async function runDigest(members, reviewer) {
+  const waiting = await collectWaitingMRs(members, reviewer);
   if (!waiting.length) {
     log(color('Review digest: nothing waiting for review — not posting.', 'dim'));
     return;
   }
   const n = waiting.length;
-  const title = `**${n} MR${n === 1 ? '' : 's'} waiting for review** (quiet ${MR_STALE_HOURS}h+, no approvals)`;
+  const title = `**${n} MR${n === 1 ? '' : 's'} waiting for ${reviewer ? 'your ' : ''}review**` +
+    ` (quiet ${MR_STALE_HOURS}h+, no approvals)`;
   await postLines(title, waiting.map(digestLine));
   log(`Review digest posted: ${n} MR(s) waiting.`);
 }
@@ -373,7 +395,7 @@ async function runDigest(members) {
 // Ticks every 30s instead of one long sleep so it fires promptly after
 // sleep/wake, and starting the daemon after digest time still posts today's.
 // Only a successful post marks the day done, so outages retry until it lands.
-async function digestScheduler(members) {
+async function digestScheduler(members, reviewer) {
   const [hh, mm] = MR_DIGEST_TIME.split(':').map(Number);
   let lastFired = '';
   for (;;) {
@@ -381,7 +403,7 @@ async function digestScheduler(members) {
     const due = now.getHours() > hh || (now.getHours() === hh && now.getMinutes() >= mm);
     if (due && lastFired !== now.toDateString()) {
       try {
-        await runDigest(members);
+        await runDigest(members, reviewer);
         lastFired = now.toDateString();
       } catch (err) {
         warn(`review digest: ${err.message} — retrying in 30s`);
@@ -392,6 +414,22 @@ async function digestScheduler(members) {
 }
 
 async function main() {
+  const digestNow = process.argv.includes('--digest-now');
+
+  // Whose review queue the digest covers: MR_REVIEWER username, the token
+  // owner when unset, or the whole team when set to `any`.
+  let reviewer = '';
+  if (DIGEST_ENABLED || digestNow) {
+    reviewer = MR_REVIEWER.toLowerCase() === 'any' ? ''
+      : MR_REVIEWER || (await apiGet('/user')).username;
+  }
+
+  if (digestNow) {
+    const members = reviewer ? [] : await resolveMembers();
+    await runDigest(members, reviewer);
+    return;
+  }
+
   const watching = [
     GROUP ? `group ${GROUP}` : '',
     GROUP && USERS.length ? ' + ' : '',
@@ -401,16 +439,12 @@ async function main() {
 
   const members = await resolveMembers();
 
-  if (process.argv.includes('--digest-now')) {
-    await runDigest(members);
-    return;
-  }
-
   log(color(`Watching ${members.length} member(s) on ${BASE}.`, 'green') +
     ` Polling every ${POLL_INTERVAL}s, posting to Discord. Ctrl-C to quit.`);
   if (DIGEST_ENABLED) {
-    log(color(`Daily review digest at ${MR_DIGEST_TIME} — MRs quiet ${MR_STALE_HOURS}h+ with no approvals.`, 'dim'));
-    digestScheduler(members).catch((e) => warn(`review digest loop stopped: ${e.message}`));
+    const scope = reviewer ? `MRs waiting on ${reviewer}` : 'team MRs';
+    log(color(`Daily review digest at ${MR_DIGEST_TIME} — ${scope}, quiet ${MR_STALE_HOURS}h+, no approvals.`, 'dim'));
+    digestScheduler(members, reviewer).catch((e) => warn(`review digest loop stopped: ${e.message}`));
   }
 
   // Remember which events we've already handled so we don't re-notify. Bounded

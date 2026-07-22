@@ -26,6 +26,8 @@ node gitlab-watch.js      # run it (Ctrl-C to quit)
 | `FETCH_CONCURRENCY`   | no       | Member fetches run in parallel per poll (default 8)      |
 | `MR_DIGEST_TIME`      | no       | Daily review-digest time, `HH:MM` local (default `09:30`), `off` disables |
 | `MR_STALE_HOURS`      | no       | Hours of silence before an MR counts as waiting (default 24) |
+| `MR_REVIEWER`         | no       | Whose review queue the digest covers: a GitLab username, default = token owner, `any` = whole team |
+| `MR_EXCLUDE_PROJECTS` | no       | Comma-separated projects to skip in the digest, by name (`wms-i18n`) or full path |
 
 Token: `<GITLAB_URL>/-/user_settings/personal_access_tokens` → scope `read_api`.
 
@@ -67,18 +69,27 @@ node check-discord.js "hello"      # send one and exit
 ## Daily review digest
 
 Besides the live event feed, once a day (default **09:30**, set `MR_DIGEST_TIME`)
-the watcher posts a digest of merge requests that look stuck:
+the watcher posts a digest of merge requests stuck waiting on **your** review:
 
 ```
-**2 MRs waiting for review** (quiet 24h+, no approvals)
+**2 MRs waiting for your review** (quiet 24h+, no approvals)
 !42: Fix authentication — Aziz Karimov · waiting 1d 2h · `org/api`
 !38: Migrate billing cron — Dilnoza Rahimova · waiting 3d 4h · `org/billing`
 ```
 
-An MR counts as *waiting* when it is **open**, **not a draft**, has **no
-approvals**, and has had **no activity** (comments, pushes, edits) for
-`MR_STALE_HOURS` hours (default 24). Longest-waiting first, each `!ref` links
-to the MR. If nothing is waiting, nothing is posted.
+An MR counts as *waiting* when **you are an assigned reviewer** and it is
+**open**, **not a draft**, has **no approvals**, and has had **no activity**
+(comments, pushes, edits) for `MR_STALE_HOURS` hours (default 24).
+Longest-waiting first, each `!ref` links to the MR. If nothing is waiting,
+nothing is posted.
+
+"You" means the token owner by default; set `MR_REVIEWER=<username>` to watch
+someone else's queue, or `MR_REVIEWER=any` to cover the whole watched team
+regardless of who's assigned.
+
+To keep noisy repos out of the digest (translation repos, mirrors, …), list
+them in `MR_EXCLUDE_PROJECTS` — comma-separated, by project name or full path,
+e.g. `MR_EXCLUDE_PROJECTS=wms-i18n,pda-i18n,workstation-i18n`.
 
 Details:
 
